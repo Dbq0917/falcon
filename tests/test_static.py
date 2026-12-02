@@ -10,6 +10,7 @@ import pytest
 import falcon
 from falcon.routing import StaticRoute
 from falcon.routing import StaticRouteAsync
+import falcon.routing.static as static
 from falcon.routing.static import _BoundedFile
 import falcon.testing as testing
 
@@ -626,6 +627,166 @@ def test_file_closed(client, patch_open):
 
     assert patch_open.current_file is not None
     assert patch_open.current_file.closed
+
+
+@pytest.mark.parametrize(
+    'accept_encoding,expected_encoding,expected_body',
+    [
+        (None, None, b'identity data'),
+        ('identity', None, b'identity data'),
+        ('deflate', None, b'identity data'),
+        ('br', 'br', b'brotli data'),
+        ('gzip', 'gzip', b'gzip data'),
+        ('gzip, br', 'br', b'brotli data'),
+        ('br;q=0.5, gzip;q=0.8', 'gzip', b'gzip data'),
+        ('br;q=0, gzip', 'gzip', b'gzip data'),
+    ],
+)
+def test_compressed_variants(
+    client, tmp_path, accept_encoding, expected_encoding, expected_body
+):
+    (tmp_path / 'app.js').write_bytes(b'identity data')
+    (tmp_path / 'app.js.br').write_bytes(b'brotli data')
+    (tmp_path / 'app.js.gz').write_bytes(b'gzip data')
+
+    client.app.add_static_route('/assets', tmp_path)
+
+    headers = {}
+    if accept_encoding is not None:
+        headers['Accept-Encoding'] = accept_encoding
+
+    response = client.simulate_request(path='/assets/app.js', headers=headers)
+    assert response.status == falcon.HTTP_200
+    assert response.content == expected_body
+    assert response.headers.get('Content-Encoding') == expected_encoding
+    assert response.headers['Vary'] == 'Accept-Encoding'
+    assert response.headers['Content-Type'] == 'text/javascript'
+    assert int(response.headers['Content-Length']) == len(expected_body)
+
+
+def test_compressed_range_uses_original(client, tmp_path):
+    source = b'0123456789abcdef'
+    (tmp_path / 'video.mp4').write_bytes(source)
+    (tmp_path / 'video.mp4.br').write_bytes(b'brotli data')
+
+    client.app.add_static_route('/media', tmp_path)
+
+    response = client.simulate_request(
+        path='/media/video.mp4',
+        headers={'Accept-Encoding': 'br', 'Range': 'bytes=1-3'},
+    )
+    assert response.status == falcon.HTTP_206
+    assert response.content == source[1:4]
+    assert response.headers['Content-Range'] == 'bytes 1-3/16'
+    assert response.headers['Vary'] == 'Accept-Encoding'
+    assert 'Content-Encoding' not in response.headers
+
+
+def test_compressed_conditional_uses_original(client, tmp_path):
+    source = b'identity data'
+    (tmp_path / 'app.js').write_bytes(source)
+    (tmp_path / 'app.js.br').write_bytes(b'brotli data')
+
+    client.app.add_static_route('/assets', tmp_path)
+
+    response = client.simulate_request(
+        path='/assets/app.js', headers={'Accept-Encoding': 'br'}
+    )
+    etag = response.headers['ETag']
+
+    response = client.simulate_request(
+        path='/assets/app.js',
+        headers={'Accept-Encoding': 'br', 'If-None-Match': etag},
+    )
+    assert response.status == falcon.HTTP_304
+    assert response.content == b''
+    assert response.headers['ETag'] == etag
+    assert response.headers['Vary'] == 'Accept-Encoding'
+
+
+def test_variant_cache_invalidation(client, tmp_path, monkeypatch):
+    source = tmp_path / 'app.js'
+    source.write_bytes(b'identity data')
+
+    variant_stats = []
+    real_stat = os.stat
+
+    def counting_stat(path, *args, **kwargs):
+        if str(path).endswith(('.br', '.gz')):
+            variant_stats.append(path)
+        return real_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, 'stat', counting_stat)
+    client.app.add_static_route('/assets', tmp_path)
+
+    response = client.simulate_request(
+        path='/assets/app.js', headers={'Accept-Encoding': 'br'}
+    )
+    assert response.content == b'identity data'
+    assert len(variant_stats) == 2
+
+    (tmp_path / 'app.js.br').write_bytes(b'brotli data')
+    response = client.simulate_request(
+        path='/assets/app.js', headers={'Accept-Encoding': 'br'}
+    )
+    assert response.content == b'brotli data'
+    assert len(variant_stats) == 4
+
+    (tmp_path / 'app.js.br').write_bytes(b'updated brotli data')
+    response = client.simulate_request(
+        path='/assets/app.js', headers={'Accept-Encoding': 'br'}
+    )
+    assert response.content == b'updated brotli data'
+    assert len(variant_stats) == 4
+
+
+def test_variant_disappears_after_discovery(client, tmp_path, monkeypatch):
+    (tmp_path / 'app.js').write_bytes(b'identity data')
+    (tmp_path / 'app.js.br').write_bytes(b'brotli data')
+
+    open_file = static._open_file
+
+    def flaky_open_file(path):
+        if str(path).endswith('.br'):
+            raise falcon.HTTPNotFound()
+        return open_file(path)
+
+    monkeypatch.setattr(static, '_open_file', flaky_open_file)
+    client.app.add_static_route('/assets', tmp_path)
+
+    response = client.simulate_request(
+        path='/assets/app.js', headers={'Accept-Encoding': 'br'}
+    )
+    assert response.status == falcon.HTTP_200
+    assert response.content == b'identity data'
+    assert 'Content-Encoding' not in response.headers
+
+
+def test_variant_unknown_preference(client, tmp_path, monkeypatch):
+    (tmp_path / 'app.js').write_bytes(b'identity data')
+    (tmp_path / 'app.js.br').write_bytes(b'brotli data')
+
+    client.app.add_static_route('/assets', tmp_path)
+    sr = client.app._static_routes[0][0]
+
+    original = sr._find_variants
+
+    def find_variants(file_path, st):
+        variants = original(file_path, st)
+        assert variants
+        return variants
+
+    monkeypatch.setattr(sr, '_find_variants', find_variants)
+
+    req = falcon.testing.create_req(
+        headers={'Accept-Encoding': 'br'}, path='/assets/app.js'
+    )
+    monkeypatch.setattr(req, 'client_prefers_encoding', lambda codings: 'zstd')
+
+    assert (
+        sr._open_variant(req, str(tmp_path / 'app.js'), os.stat(tmp_path / 'app.js'))
+        is None
+    )
 
 
 def test_options_request(client, patch_open):

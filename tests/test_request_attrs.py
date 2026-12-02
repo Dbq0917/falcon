@@ -418,6 +418,62 @@ class TestRequestAttributes:
         assert not req.client_accepts('text/plain')
         assert not req.client_accepts('application/json')
 
+    def test_accept_encoding(self, asgi):
+        headers = {'Accept-Encoding': 'gzip, br;q=0.8'}
+        req = create_req(asgi, headers=headers)
+
+        assert req.accept_encoding == 'gzip, br;q=0.8'
+        assert req.client_accepts_encoding('gzip')
+        assert req.client_accepts_encoding('br')
+        assert req.client_accepts_encoding('identity')
+        assert not req.client_accepts_encoding('deflate')
+        assert req.client_prefers_encoding(['br', 'gzip']) == 'gzip'
+
+    def test_accept_encoding_missing(self, asgi):
+        req = create_req(asgi)
+
+        assert req.accept_encoding is None
+        assert req.client_accepts_encoding('identity')
+        assert not req.client_accepts_encoding('gzip')
+        assert req.client_prefers_encoding(['br', 'gzip']) is None
+
+    @pytest.mark.parametrize(
+        'header,candidates,expected',
+        [
+            ('gzip', ['br', 'gzip'], 'gzip'),
+            ('br', ['br', 'gzip'], 'br'),
+            ('br;q=0.5, gzip;q=0.7', ['br', 'gzip'], 'gzip'),
+            ('gzip;q=0.5, br;q=0.5', ['br', 'gzip'], 'br'),
+            ('gzip;q=0.5, gzip;q=0.8, br', ['br', 'gzip'], 'br'),
+            ('gzip;level=1, br', ['br', 'gzip'], 'br'),
+            ('*', ['br', 'gzip'], 'br'),
+            ('gzip;q=0, *;q=0.5', ['br', 'gzip'], 'br'),
+            ('identity;q=0, gzip', ['identity', 'gzip'], 'gzip'),
+            ('gzip;q=bogus, br;q=2', ['br', 'gzip'], None),
+            (', gzip', ['br', 'gzip'], 'gzip'),
+            ('', ['br', 'gzip'], None),
+        ],
+    )
+    def test_client_prefers_encoding(self, asgi, header, candidates, expected):
+        req = create_req(asgi, headers={'Accept-Encoding': header})
+        assert req.client_prefers_encoding(candidates) == expected
+
+    @pytest.mark.parametrize(
+        'header,coding,expected',
+        [
+            ('gzip', 'gzip', True),
+            ('gzip;q=0', 'gzip', False),
+            ('*', 'gzip', True),
+            ('br', 'identity', True),
+            ('identity;q=0', 'identity', False),
+            ('*;q=0', 'identity', False),
+            ('bogus', 'gzip', False),
+        ],
+    )
+    def test_client_accepts_encoding(self, asgi, header, coding, expected):
+        req = create_req(asgi, headers={'Accept-Encoding': header})
+        assert req.client_accepts_encoding(coding) == expected
+
     def test_client_accepts_props(self, asgi):
         headers = {'Accept': 'application/xml'}
         req = create_req(asgi, headers=headers)

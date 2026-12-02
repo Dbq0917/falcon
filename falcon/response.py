@@ -1051,6 +1051,20 @@ class Response:
     header should be set manually using the set_header method.
     """
 
+    content_encoding: str | None = _header_property(
+        'Content-Encoding',
+        """Set the Content-Encoding header.
+
+        The value identifies any content coding (e.g., ``'gzip'`` or ``'br'``)
+        that has been applied to the response body.
+        """,
+    )
+    """Set the Content-Encoding header.
+
+    The value identifies any content coding (e.g., ``'gzip'`` or ``'br'``)
+    that has been applied to the response body.
+    """
+
     content_length: str | int | None = _header_property(
         'Content-Length',
         """Set the Content-Length header.

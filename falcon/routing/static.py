@@ -39,6 +39,15 @@ def _open_file(file_path: str | Path) -> tuple[io.BufferedReader, os.stat_result
     return fh, st
 
 
+def _stat_key(st: os.stat_result) -> tuple[int, int, int]:
+    """Return the stat components used to invalidate cached file metadata."""
+    mtime_ns = getattr(st, 'st_mtime_ns', None)
+    if mtime_ns is None:
+        mtime_ns = int(st.st_mtime * 1_000_000_000)
+
+    return mtime_ns, st.st_size, getattr(st, 'st_ino', 0)
+
+
 def _set_range(
     fh: io.BufferedReader, st: os.stat_result, req_range: tuple[int, int] | None
 ) -> tuple[ReadableIO, int, tuple[int, int, int] | None]:
@@ -155,6 +164,13 @@ class StaticRoute:
 
         directory (Union[str, pathlib.Path]): The source directory from which to
             serve files. Must be an absolute path.
+
+            Pre-compressed variants of individual files may also be provided
+            by naming them with a ``.br`` (Brotli) or ``.gz`` (gzip) suffix.
+            When the client accepts the corresponding content coding, the
+            matching variant is served with a ``Content-Encoding`` header,
+            while conditional requests and byte ranges continue to use the
+            original file's metadata.
         downloadable (bool): Set to ``True`` to include a
             Content-Disposition header in the response. The "filename"
             directive is simply set to the name of the requested file.
@@ -184,6 +200,13 @@ class StaticRoute:
     # NOTE(kgriffs): If somehow an executable code exploit is triggerable, this
     # minimizes how much can be included in the payload.
     _MAX_NON_PREFIXED_LEN: ClassVar[int] = 512
+
+    # Brotli is listed first so that it wins when the client accepts both
+    # codings with an equal q-value.
+    _VARIANT_SUFFIXES: ClassVar[tuple[tuple[str, str], ...]] = (
+        ('.br', 'br'),
+        ('.gz', 'gzip'),
+    )
 
     def __init__(
         self,
@@ -216,12 +239,82 @@ class StaticRoute:
 
         self._prefix = prefix
         self._downloadable = downloadable
+        self._variant_cache: dict[
+            str,
+            tuple[tuple[int, ...], tuple[tuple[str, str], ...]],
+        ] = {}
 
     def match(self, path: str) -> bool:
         """Check whether the given path matches this route."""
         if self._fallback_filename is None:
             return path.startswith(self._prefix)
         return path.startswith(self._prefix) or path == self._prefix[:-1]
+
+    def _find_variants(
+        self, file_path: str, st: os.stat_result
+    ) -> tuple[tuple[str, str], ...]:
+        """Return the available pre-compressed variants for a static file.
+
+        The variant search is cached using the source and directory stat
+        signatures, so that the sidecar suffixes are not probed on every
+        request. A source or directory change invalidates the cached result.
+        """
+        try:
+            dir_st = os.stat(os.path.dirname(file_path))
+        except OSError:
+            dir_key: tuple[int, ...] = ()
+        else:
+            dir_key = _stat_key(dir_st)
+
+        source_key = _stat_key(st)
+        cache_key = source_key + dir_key
+
+        cached = self._variant_cache.get(file_path)
+        if cached is not None and cached[0] == cache_key:
+            return cached[1]
+
+        variants = []
+        for suffix, encoding in self._VARIANT_SUFFIXES:
+            variant_path = file_path + suffix
+            try:
+                os.stat(variant_path)
+            except OSError:
+                continue
+            variants.append((encoding, variant_path))
+
+        result = tuple(variants)
+        self._variant_cache[file_path] = (cache_key, result)
+        return result
+
+    def _open_variant(
+        self, req: Request, file_path: str, st: os.stat_result
+    ) -> tuple[io.BufferedReader, os.stat_result, str] | None:
+        """Open the best accepted pre-compressed variant, if any."""
+        variants = self._find_variants(file_path, st)
+        if not variants:
+            return None
+
+        encoding = req.client_prefers_encoding(
+            variant_encoding for variant_encoding, _ in variants
+        )
+        if encoding is None:
+            return None
+
+        for variant_encoding, variant_path in variants:
+            if variant_encoding != encoding:
+                continue
+
+            try:
+                variant_fh, variant_st = _open_file(variant_path)
+            except falcon.HTTPNotFound:
+                # The variant disappeared after the cache was populated;
+                # retry discovery on the next request.
+                self._variant_cache.pop(file_path, None)
+                return None
+
+            return variant_fh, variant_st, encoding
+
+        return None
 
     def __call__(self, req: Request, resp: Response, **kw: Any) -> None:
         """Resource responder for this route."""
@@ -279,12 +372,28 @@ class StaticRoute:
         last_modified = last_modified.replace(microsecond=0)
         resp.last_modified = last_modified
 
+        # Include Accept-Encoding even when serving the identity representation
+        # so that caches do not reuse it for encoded requests.
+        resp.append_header('Vary', 'Accept-Encoding')
+
         if _is_not_modified(req, etag, last_modified):
             fh.close()
             resp.status = falcon.HTTP_304
             return
 
         req_range = req.range if req.range_unit == 'bytes' else None
+        encoding = None
+
+        # Byte ranges must always be served from the identity representation,
+        # since compressed bytes do not correspond to the same ranges in the
+        # source file.
+        if req_range is None and req.get_header('Range') is None:
+            variant = self._open_variant(req, file_path, st)
+            if variant is not None:
+                variant_fh, variant_st, encoding = variant
+                fh.close()
+                fh, st = variant_fh, variant_st
+
         try:
             stream, length, content_range = _set_range(fh, st, req_range)
         except OSError:
@@ -297,6 +406,8 @@ class StaticRoute:
             suffix, 'application/octet-stream'
         )
         resp.accept_ranges = 'bytes'
+        if encoding is not None:
+            resp.content_encoding = encoding
 
         if self._downloadable:
             resp.downloadable_as = os.path.basename(file_path)

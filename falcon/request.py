@@ -418,6 +418,14 @@ class Request:
             return '*/*'
 
     @property
+    def accept_encoding(self) -> str | None:
+        """Value of the Accept-Encoding header, or ``None`` if it is missing."""
+        try:
+            return self.env['HTTP_ACCEPT_ENCODING'] or None
+        except KeyError:
+            return None
+
+    @property
     def content_length(self) -> int | None:
         """Value of the Content-Length header converted to an ``int``.
 
@@ -1277,6 +1285,53 @@ class Request:
             return mediatypes.quality(media_type, accept) != 0.0
         except ValueError:
             return False
+
+    def client_accepts_encoding(self, content_coding: str) -> bool:
+        """Determine whether the client accepts a given content coding.
+
+        Args:
+            content_coding (str): A content coding to check, such as
+                ``'gzip'``, ``'br'``, or ``'identity'``.
+
+        Returns:
+            bool: ``True`` if the client has indicated that it accepts the
+            specified content coding. If the Accept-Encoding header is
+            missing, only ``'identity'`` is considered acceptable.
+        """
+        header = self.accept_encoding
+        if header is None:
+            return content_coding.lower() == 'identity'
+
+        codings = helpers._parse_accept_encoding(header)
+        return helpers._accept_encoding_quality(content_coding, codings) > 0.0
+
+    def client_prefers_encoding(self, content_codings: Iterable[str]) -> str | None:
+        """Return the client's preferred content coding given several choices.
+
+        Args:
+            content_codings (iterable of str): One or more content codings
+                from which to choose the client's preferred coding.
+
+        Returns:
+            str: The client's preferred content coding, based on the
+            Accept-Encoding header. Returns ``None`` if the header is missing
+            or the client does not accept any of the given codings.
+        """
+        header = self.accept_encoding
+        if header is None:
+            return None
+
+        codings = helpers._parse_accept_encoding(header)
+        best_coding = None
+        best_quality = 0.0
+
+        for coding in content_codings:
+            quality = helpers._accept_encoding_quality(coding, codings)
+            if quality > best_quality:
+                best_coding = coding
+                best_quality = quality
+
+        return best_coding
 
     def client_prefers(self, media_types: Iterable[str]) -> str | None:
         """Return the client's preferred media type, given several choices.

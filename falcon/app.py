@@ -772,6 +772,13 @@ class App(Generic[_ReqT, _RespT]):
             For ASGI apps, file reads are made non-blocking by scheduling
             them on the default executor.
 
+        Note:
+            If pre-compressed versions of static files are available with a
+            ``.br`` (Brotli) or ``.gz`` (gzip) suffix, they will be served
+            when the client's ``Accept-Encoding`` header allows it. Such
+            responses include the corresponding ``Content-Encoding`` header,
+            as well as ``Vary: Accept-Encoding``.
+
         Static routes are matched in LIFO order. Therefore, if the same
         prefix is used for two routes, the second one will override the
         first. This also means that more specific routes should be added

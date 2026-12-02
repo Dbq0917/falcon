@@ -16,7 +16,9 @@
 
 from __future__ import annotations
 
+import functools
 from http import cookies as http_cookies
+import math
 import re
 from typing import Any, Literal, TYPE_CHECKING
 
@@ -40,6 +42,63 @@ _COOKIE_NAME_RESERVED_CHARS = re.compile(
 #   been standardized since 1999, and it makes the regex simpler
 #   and more performant.
 _ENTITY_TAG_PATTERN = re.compile(r'([Ww]/)?"([^"]*)"')
+
+
+@functools.lru_cache(maxsize=256)
+def _parse_accept_encoding(header: str) -> dict[str, float]:
+    """Parse an Accept-Encoding header value into content-coding qualities.
+
+    Args:
+        header (str): Value of an Accept-Encoding header.
+
+    Returns:
+        dict: Map of lowercased content-coding names to their q-values. The
+        special ``'*'`` key, when present, applies to any coding that is not
+        explicitly listed in the header.
+    """
+    codings: dict[str, float] = {}
+
+    for item in header.split(','):
+        coding, semicolon, params = item.partition(';')
+        coding = coding.strip().lower()
+        if not coding:
+            continue
+
+        quality = 1.0
+        if semicolon:
+            for param in params.split(';'):
+                name, equals, value = param.partition('=')
+                if equals and name.strip().lower() == 'q':
+                    try:
+                        quality = float(value.strip())
+                    except (TypeError, ValueError):
+                        quality = 0.0
+
+                    if not math.isfinite(quality) or not 0.0 <= quality <= 1.0:
+                        quality = 0.0
+
+        if coding in codings:
+            quality = max(quality, codings[coding])
+        codings[coding] = quality
+
+    return codings
+
+
+def _accept_encoding_quality(coding: str, codings: dict[str, float]) -> float:
+    """Return the quality of a content coding for a parsed header."""
+    coding = coding.lower()
+
+    try:
+        return codings[coding]
+    except KeyError:
+        pass
+
+    if coding == 'identity':
+        # Identity is acceptable unless explicitly excluded, either directly
+        # or via the wildcard.
+        return codings.get('*', 1.0)
+
+    return codings.get('*', 0.0)
 
 
 def _parse_cookie_header(header_value: str) -> dict[str, list[str]]:

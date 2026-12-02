@@ -281,6 +281,14 @@ class Request(request.Request):
             return '*/*'
 
     @property
+    def accept_encoding(self) -> str | None:
+        """Value of the Accept-Encoding header, or ``None`` if it is missing."""
+        try:
+            return self._asgi_headers[b'accept-encoding'].decode('latin1') or None
+        except KeyError:
+            return None
+
+    @property
     def content_length(self) -> int | None:
         try:
             value = self._asgi_headers[b'content-length']

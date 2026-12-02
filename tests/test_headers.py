@@ -39,6 +39,7 @@ class HeaderHelpersResource:
     def on_get(self, req, resp):
         resp.text = '{}'
         resp.content_type = 'x-falcon/peregrine'
+        resp.content_encoding = 'gzip'
         resp.cache_control = [
             'public',
             'private',
@@ -560,6 +561,9 @@ class TestHeaders:
 
         assert resp.content_location == '/things/78'
         assert result.headers['Content-Location'] == '/things/78'
+
+        assert resp.content_encoding == 'gzip'
+        assert result.headers['Content-Encoding'] == 'gzip'
 
         content_range = 'bytes 0-499/10240'
         assert resp.content_range == content_range
